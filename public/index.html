@@ -1557,223 +1557,113 @@ async function openHand(sealed, privKey, salt){
 }
 /* (ENGINE END) */
 
-/* ---------- online play: table sync ---------- */
-/* Everything a table needs lives in the shared database, so a dropped connection only pauses the game:
-   online/<game>/seats/<player>  one per seat, written only by the person sitting there (their bids and cards played)
-   online/<game>/deals/r<round>  that round's hands, each sealed for its owner, written by the round's dealer
-   games/<game>                  the normal scorebook record, filled in round by round
-   A live room only shows who has the table open; nothing in it is trusted for the game itself. */
-const TAB = newId();
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+/* ---------- online play: connection to the table server ---------- */
+/* Each online game has its own server (see src/table-do.js). The phone opens a WebSocket to it,
+   signs in with a hello message, and from then on gets the whole public table state plus its own
+   hand after every change. The server deals, enforces turns and rules, and keeps score; the phone
+   only shows the table and sends bids and cards. */
 const ON = {gid: null};
 function onFresh(gid){
-  Object.assign(ON, {gid, unsubs: [], seats: {}, deals: {}, seatsOk: false, dealsOk: false, ready: false, err: null, room: null, roomOk: false, roomSince: 0, online: new Set(),
-    hands: {}, opening: {}, handErr: {}, sel: null, bidSel: null, busy: false, dealing: {}, since: {}, scribed: '', scribeWait: {}, timer: null, cache: null, ver: 0, fb: false, pubFix: false,
-    lastKey: undefined, roundsSeen: undefined, swoop: null, pending: null, swept: new Set(), seen: {}, fx: {}});
+  Object.assign(ON, {gid, ws: null, state: null, you: {pid: null, hand: []}, ready: false, err: null, gone: null,
+    tries: 0, retry: null, ping: null, busy: false, sel: null, bidSel: null, seats: {}, deals: {}, handErr: {},
+    lastKey: undefined, roundsSeen: undefined, swoop: null, pending: null, swept: new Set(), seen: {}, fx: {}, ended: false});
   clearTimeout(swoopTimer); document.querySelectorAll('.swoop-card').forEach(e => e.remove());
 }
 let swoopTimer = null;
 onFresh(null);
-let KEYS = null, keysP = null;
 
-function onOpen(gid){
+async function onOpen(gid){
   if (ON.gid === gid) return;
   onClose();
   onFresh(gid);
-  const db = Store.db; if (!db) return;
-  const fail = err => { ON.err = err && err.code; scheduleRender(); };
-  ON.unsubs.push(db.collection('online/' + gid + '/seats').onSnapshot(snap => {
-    const m = {}; snap.docs.forEach(d => { m[d.id] = d.data(); });
-    ON.seats = m; ON.ver++;
-    if (!snap.metadata.fromCache){ ON.seatsOk = true; ON.ready = ON.seatsOk && ON.dealsOk; }
-    scheduleRender();
-  }, fail));
-  ON.unsubs.push(db.collection('online/' + gid + '/deals').onSnapshot(snap => {
-    const m = {}; snap.docs.forEach(d => { const x = d.data(); if (x && x.hands && Number.isInteger(x.ri)) m[x.ri] = x; });
-    ON.deals = m; ON.ver++;
-    if (!snap.metadata.fromCache){ ON.dealsOk = true; ON.ready = ON.seatsOk && ON.dealsOk; }
-    scheduleRender();
-  }, fail));
-  (async () => {
-    try {
-      const r = window.claude && typeof window.claude.use === 'function' ? await window.claude.use('room') : null;
-      if (!r || ON.gid !== gid) return;
-      const nr = await r.join('jd-' + gid);
-      if (ON.gid !== gid){ nr.leave().catch(() => {}); return; }
-      ON.room = nr;
-      nr.presence({uid: S.userId || null}).catch(() => {});
-      ON.unsubs.push(nr.onPeers(ch => {
-        const s = new Set();
-        ch.peers.forEach(p => { const u = p.by || (p.presence && typeof p.presence.uid === 'string' ? p.presence.uid : null); if (u) s.add(u); });
-        ON.online = s; if (!ON.roomOk){ ON.roomOk = true; ON.roomSince = Date.now(); }
-        scheduleRender();
-      }, () => { ON.roomOk = false; scheduleRender(); }));
-    } catch(e){}
-  })();
-  ON.timer = setInterval(() => {
-    onTick();
-  }, 1500);
-  if (S.userId) ensureKeys();
+  await Store.q.catch(() => {}); // the game record must reach the server before its table can load it
+  if (ON.gid === gid) connect(gid);
+}
+function connect(gid){
+  if (ON.gid !== gid) return;
+  let ws;
+  try { ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/tables/${encodeURIComponent(gid)}/ws`); }
+  catch(e){ scheduleReconnect(gid); return; }
+  ON.ws = ws;
+  ws.addEventListener('open', async () => {
+    let token = null; try { token = await AUTH.getToken(); } catch(e){}
+    if (ON.ws !== ws) return;
+    ws.send(JSON.stringify({type: 'hello', token}));
+    clearInterval(ON.ping); ON.ping = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25000);
+  });
+  ws.addEventListener('message', e => {
+    if (ON.ws !== ws || e.data === 'pong') return;
+    let m; try { m = JSON.parse(e.data); } catch(x){ return; }
+    if (m.type === 'state'){
+      const wasStatus = ON.state && ON.state.status;
+      ON.state = m.state; ON.you = m.you || {pid: null, hand: []}; ON.ready = true; ON.tries = 0; ON.err = null; ON.busy = false;
+      if (m.state.status === 'ended' && wasStatus !== 'ended') Store.load(false).catch(() => {});
+      if (m.state.status === 'cancelled'){ toast('This table was cancelled.'); Store.load(false).catch(() => {}); closeLive(); return; }
+      scheduleRender();
+    } else if (m.type === 'error'){
+      ON.busy = false;
+      if (m.code === 'signed_out'){ AUTH.signOut(); return; }
+      toast(m.message || 'That move wasn’t allowed.'); scheduleRender();
+    } else if (m.type === 'gone'){
+      ON.gone = m.reason;
+      if (m.reason === 'missing' && ON.tries < 3){ return; } // the game may still be on its way to the server: retry on close
+      toast(m.reason === 'forbidden' ? 'You aren’t in this party.' : 'This table isn’t available.');
+      closeLive();
+    }
+  });
+  ws.addEventListener('close', () => {
+    if (ON.ws !== ws) return;
+    clearInterval(ON.ping);
+    if (ON.gid === gid && (!ON.gone || ON.gone === 'missing')) scheduleReconnect(gid);
+  });
+}
+function scheduleReconnect(gid){
+  if (ON.gid !== gid) return;
+  ON.tries++; ON.gone = null;
+  if (ON.ready) scheduleRender(); // shows "Reconnecting…"
+  clearTimeout(ON.retry);
+  ON.retry = setTimeout(() => connect(gid), Math.min(10000, 600 * 2 ** Math.min(ON.tries, 4)));
 }
 function onClose(){
   if (!ON.gid) return;
-  (ON.unsubs || []).forEach(u => { try { u(); } catch(e){} });
-  if (ON.room) ON.room.leave().catch(() => {});
-  clearInterval(ON.timer);
+  clearTimeout(ON.retry); clearInterval(ON.ping);
+  const ws = ON.ws; ON.ws = null;
+  try { if (ws) ws.close(); } catch(e){}
   onFresh(null);
 }
-
-/* My key pair: made once per account, kept in my private storage so any of my devices can open my cards. */
-function ensureKeys(){
-  if (KEYS) return Promise.resolve(KEYS);
-  if (keysP) return keysP;
-  if (!Store.db || !S.userId || !hasSubtle()) return Promise.resolve(null);
-  const ref = Store.db.doc('data/users/' + S.userId + '/jdkey');
-  keysP = (async () => {
-    for (let attempt = 0; attempt < 4; attempt++){
-      const snap = await ref.get();
-      const d = snap.exists ? snap.data() : null;
-      if (d && d.priv && d.pub) return {pub: d.pub, priv: await importPriv(d.priv)};
-      if (snap.metadata.fromCache){ await sleep(1500); continue; }
-      const lease = await ref.acquire({holder: S.userId + ':' + TAB, ttlMs: 15000});
-      if (!lease.acquired){ await sleep(2500); continue; }
-      const again = await ref.get(), d2 = again.exists ? again.data() : null;
-      if (d2 && d2.priv && d2.pub) return {pub: d2.pub, priv: await importPriv(d2.priv)};
-      const kp = await makeKeyPair();
-      await ref.set({pub: kp.pub, priv: kp.priv, at: Date.now()});
-      return {pub: kp.pub, priv: await importPriv(kp.priv)};
-    }
-    return null;
-  })().catch(() => null).then(k => { KEYS = k; keysP = null; scheduleRender(); return k; });
-  return keysP;
+function tableSend(msg){
+  if (!ON.ws || ON.ws.readyState !== 1){ toast('Reconnecting to the table…'); return false; }
+  ON.ws.send(JSON.stringify(msg)); return true;
 }
 
-const seatRef = pid => Store.db.doc('online/' + ON.gid + '/seats/' + pid);
-const seatUid = pid => { const s = ON.seats[pid]; return s && typeof s.uid === 'string' ? s.uid : null; };
-const mySeat = g => (S.userId && g.playerIds.find(p => seatUid(p) === S.userId)) || null;
-/* true = has the table open, false = doesn't, null = can't tell (no live room) */
-function onlineOf(pid){
-  const u = seatUid(pid);
-  if (!u) return null;
-  if (u === S.userId) return true;
-  if (!ON.roomOk || Date.now() - ON.roomSince < 4000) return ON.online.has(u) ? true : null;
-  return ON.online.has(u);
-}
-function onDerive(g){
-  const key = ON.ver + ':' + g.id + ':' + (g.trump ? 1 : 0) + (g.trumpOrder || []).join('');
-  if (ON.cache && ON.cache.key === key) return ON.cache.d;
-  const d = deriveOnline(g, ON.seats, ON.deals);
-  ON.cache = {key, d};
-  return d;
-}
+/* Helpers the table views read. */
+const seatUid = pid => { const s = ON.state && ON.state.seats[pid]; return s && s.taken ? (ON.you.pid === pid ? S.userId : 'someone') : null; };
+const mySeat = () => ON.you.pid || null;
+function onlineOf(pid){ const s = ON.state && ON.state.seats[pid]; return s && s.taken ? !!s.online : null; }
+const onDerive = () => ON.state.d;
+const myHand = () => ON.you.hand || [];
+const tableReveal = g => (ON.state && ON.state.reveal) || g.reveal;
 function canRunTable(g){
   if (S.readOnly || !g) return false;
   const party = S.data.parties[g.partyId];
   if ((g.online || {}).host === S.userId) return true;
-  if (party && party.leaderId) return isLeader(party);
+  if (party && party.leaderUser) return isLeader(party);
   return !!mySeat(g);
 }
-
-async function claimSeat(pid){
-  const g = S.data.games[ON.gid], pl = S.data.players[pid];
-  if (!g || !Store.db || !S.userId || ON.busy) return;
-  if (!pl || pl.claimedBy !== S.userId){ toast('Only the person linked to this player can take the seat.'); return; }
-  if (mySeat(g)){ toast('You already have a seat at this table.'); return; }
-  ON.busy = true; scheduleRender();
-  try {
-    const keys = await ensureKeys();
-    const ref = seatRef(pid);
-    const lease = await ref.acquire({holder: S.userId + ':' + TAB, ttlMs: 8000});
-    if (!lease.acquired){ toast('Someone is taking that seat right now. Try again in a moment.'); return; }
-    const snap = await ref.get(), cur = snap.exists ? snap.data() : null;
-    if (cur && cur.uid && cur.uid !== S.userId){ toast('That seat is already taken.'); return; }
-    if (cur && cur.uid === S.userId) await ref.update({pub: keys ? keys.pub : null});
-    else await ref.set({pid, uid: S.userId, pub: keys ? keys.pub : null, joinedAt: Date.now(), bids: {}, plays: {}});
-  } catch(e){ writeError(e); }
-  finally { ON.busy = false; scheduleRender(); }
-}
-function startTable(){
-  const g = S.data.games[ON.gid]; if (!g || !Store.db || !ON.ready) return;
-  if (!mySeat(g) || !g.playerIds.every(seatUid)) return;
-  const now = Date.now();
-  Store.run('games/' + g.id, () => Store.db.doc('games/' + g.id).update({online: {state: 'play', startedAt: now}, startedAt: now}));
-}
-async function dealRound(g, d){
-  try {
-    const ref = Store.db.doc('online/' + g.id + '/deals/r' + d.ri);
-    const lease = await ref.acquire({holder: S.userId + ':' + TAB, ttlMs: 15000});
-    if (!lease.acquired) return;
-    const snap = await ref.get();
-    if (snap.exists && snap.data().hands) return;
-    const hands = dealHands(d.order, d.m, decksOf(g)), sealed = {};
-    for (const p of g.playerIds) sealed[p] = await sealHand(hands[p], ON.seats[p] && ON.seats[p].pub, g.id + ':' + p + ':' + d.ri);
-    await ref.set({ri: d.ri, by: S.userId, at: Date.now(), hands: sealed});
-  } catch(e){ ON.dealing[d.ri] = 0; writeError(e); }
-}
-function writeRounds(g, d, over){
-  const body = {rounds: d.rounds, scores: gameScores({playerIds: g.playerIds, rounds: d.rounds})};
-  if (over) Object.assign(body, {status: 'done', endedAt: Date.now(), online: {state: 'ended'}});
-  Store.run('games/' + g.id, () => Store.db.doc('games/' + g.id).update(body)).then(ok => { if (!ok) ON.scribed = ''; });
-}
-/* Runs after every update: deals when it's my turn to, and copies finished rounds into the scorebook. */
-function onTick(){
-  const g = ON.gid && S.data.games[ON.gid];
-  if (!g || !ON.ready || !Store.db || S.readOnly || g.status !== 'live' || (g.online || {}).state !== 'play') return;
-  const me = mySeat(g); if (!me) return;
-  const d = onDerive(g), now = Date.now();
-  if (KEYS && ON.seats[me] && (ON.seats[me].pub || {}).n !== KEYS.pub.n && !ON.pubFix){
-    ON.pubFix = true; Store.run('seat:' + me, () => seatRef(me).update({pub: KEYS.pub}));
-  }
-  if (d.phase === 'deal'){
-    const since = ON.since['d' + d.ri] || (ON.since['d' + d.ri] = now);
-    /* Cards are dealt automatically: the player who finished the last round goes first, everyone else
-       steps in a few seconds later if that didn't happen. A short lease stops two phones dealing at once. */
-    const first = d.finisher || g.playerIds[0], wait = (d.ri ? 3800 : 300) + (first === me ? 0 : 3500);
-    if (now - since >= wait && !(ON.dealing[d.ri] > now - 20000)){ ON.dealing[d.ri] = now; dealRound(g, d); }
-  }
-  const over = d.phase === 'over';
-  if (d.rounds.length > (g.rounds || []).length || (over && g.status !== 'done')){
-    const key = d.rounds.length + (over ? 'o' : '');
-    if (ON.scribed !== key){
-      const w = ON.scribeWait[key] || (ON.scribeWait[key] = now);
-      if (d.finisher === me || now - w > 6000){ ON.scribed = key; writeRounds(g, d, over); }
-    }
-  }
-}
-function myHand(g, d, pid){
-  const deal = ON.deals[d.ri]; if (!deal) return null;
-  const key = d.ri + ':' + deal.at;
-  if (ON.hands[key]) return ON.hands[key];
-  if (ON.opening[key] || ON.handErr[key]) return null;
-  const sealed = deal.hands && deal.hands[pid];
-  ON.opening[key] = true;
-  const gid = g.id;
-  (async () => { const k = sealed && !sealed.o ? await ensureKeys() : null; return openHand(sealed, k && k.priv, gid + ':' + pid + ':' + d.ri); })()
-    .then(h => { if (ON.gid === gid) ON.hands[key] = Array.isArray(h) ? h : []; })
-    .catch(() => { if (ON.gid === gid) ON.handErr[key] = true; })
-    .finally(() => { if (ON.gid === gid) ON.opening[key] = false; scheduleRender(); });
-  return null;
-}
+function claimSeat(pid){ if (tableSend({type: 'sit', pid})){ ON.busy = true; scheduleRender(); } }
+function startTable(){ if (tableSend({type: 'start'})){ ON.busy = true; scheduleRender(); } }
 function submitBid(v){
-  const g = S.data.games[ON.gid]; if (!g || !ON.ready || ON.busy) return;
-  const d = onDerive(g), me = mySeat(g);
-  if (d.phase !== 'bid' || d.turn !== me || !Number.isInteger(v) || v < 0 || v > d.m || v === d.forbidden) return;
-  ON.busy = true; ON.bidSel = null;
-  Store.run('seat:' + me, () => seatRef(me).update({bids: {[d.ri]: v}, at: Date.now()})).finally(() => { ON.busy = false; scheduleRender(); });
-  renderScreen();
+  const d = ON.state && ON.state.d;
+  if (!d || ON.busy || d.phase !== 'bid' || d.turn !== mySeat() || v === d.forbidden) return;
+  if (tableSend({type: 'bid', v})){ ON.busy = true; ON.bidSel = null; renderScreen(); }
 }
 function playCard(c){
-  const g = S.data.games[ON.gid]; if (!g || !ON.ready || ON.busy) return;
-  const d = onDerive(g), me = mySeat(g);
-  if (d.phase !== 'play' || d.turn !== me) return;
-  const hand = myHand(g, d, me); if (!hand) return;
-  const mine = ((ON.seats[me].plays || {})[d.ri]) || [];
-  if (mine.length !== d.t || !legalCards(handLeft(hand, mine), d.trick).includes(c)) return;
-  ON.busy = true; ON.sel = null;
-  Store.run('seat:' + me, () => seatRef(me).update({plays: {[d.ri]: [...mine, c]}, at: Date.now()})).finally(() => { ON.busy = false; scheduleRender(); });
-  renderScreen();
+  const d = ON.state && ON.state.d;
+  if (!d || ON.busy || d.phase !== 'play' || d.turn !== mySeat()) return;
+  if (!legalCards(myHand(), d.trick).includes(c)) return;
+  if (tableSend({type: 'play', c})){ ON.busy = true; ON.sel = null; renderScreen(); }
 }
-
+function onTick(){}
 
 /* ---------- online play: motion and sound ---------- */
 const CRACK = '<svg class="ocrack" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><path pathLength="100" d="M63 0 L57 9 L65 15 L55 23 L61 30 L54 40"/><path pathLength="100" d="M57 9 L46 12 L39 9 M55 23 L69 27 L77 24 M61 30 L50 34"/></svg>';
@@ -1909,7 +1799,7 @@ function roundDone(g, d){
   if (ON.roundsSeen === undefined){ ON.roundsSeen = d.rounds.length; return; }
   if (d.rounds.length <= ON.roundsSeen || ON.swoop) return;
   ON.roundsSeen = d.rounds.length;
-  const r = d.rounds[d.rounds.length - 1], done = d.rounds.length, total = d.total, gid = g.id, me = mySeat(g), live = g.reveal === 'live';
+  const r = d.rounds[d.rounds.length - 1], done = d.rounds.length, total = d.total, gid = g.id, me = mySeat(g), live = tableReveal(g) === 'live';
   setTimeout(() => {
     if (ON.gid !== gid) return;
     const now = Date.now();
@@ -1971,20 +1861,18 @@ function viewOnline(gid){
   const g = S.data.games[gid];
   if (!g || g.status === 'deleted'){ S.game = null; return null; }
   if (g.status === 'done' && !(ON.gid === gid && ON.ready && onDerive(g).phase === 'over')){ S.shown[gid] = true; setTimeout(() => { onClose(); confetti(); }, 0); return viewLive(gid); }
-  if (!Store.db) return onHead('Table') + `<main class="wrap"><div class="empty"><h2>Open the shared link to play</h2><p>Online tables need the synced scorebook. Open this page from its Claude link while signed in.</p></div></main>`;
   onOpen(gid);
-  if (ON.err) return onHead('Table') + `<main class="wrap"><div class="empty"><h2>The table stopped syncing</h2><p>Close it and open it again to reconnect. Nothing is lost.</p></div></main>`;
-  const st = (g.online || {}).state || 'lobby';
-  if (!ON.ready) return onHead('Table') + `<main class="wrap"><div class="empty"><div class="fan">${card('', SUITS[0])}${card('', SUITS[3])}${card('', SUITS[1])}</div><p>Joining the table…</p></div></main>`;
-  return st === 'lobby' ? viewLobby(g) : viewTable(g);
+  if (!ON.ready) return onHead('Table') + `<main class="wrap"><div class="empty"><div class="fan">${card('', SUITS[0])}${card('', SUITS[3])}${card('', SUITS[1])}</div><p>${ON.tries > 1 ? 'Reconnecting…' : 'Joining the table…'}</p></div></main>`;
+  return ON.state.status === 'lobby' ? viewLobby(g) : viewTable(g);
 }
 
+const reconnecting = () => ON.ws && ON.ws.readyState !== 1 ? `<div class="banner" role="status"><span><b>Reconnecting…</b> The game waits for you.</span></div>` : '';
 function viewLobby(g){
   const party = S.data.parties[g.partyId], ids = g.playerIds, n = ids.length, D = decksOf(g), me = mySeat(g);
   const joined = ids.filter(seatUid).length, all = joined === n, mine = meId();
   let h = onHead('Online Table', onMenuBtn);
   h += `<main class="wrap game"><h1 class="large" style="margin-top:8px">Online Table</h1>
-    <p class="subhead">${esc(party ? party.name : '')} · ${plural(n, 'player')} · ${roundCount(n, D)} rounds${D === 2 ? ' · 2 decks' : ''}</p>${statusBanners()}`;
+    <p class="subhead">${esc(party ? party.name : '')} · ${plural(n, 'player')} · ${roundCount(n, D)} rounds${D === 2 ? ' · 2 decks' : ''}</p>${statusBanners()}${reconnecting()}`;
   h += `<div class="sec"><div class="sec-h"><span>Seats</span><span>${joined} of ${n} seated</span></div><div class="list">${ids.map((p, i) => {
     const uid = seatUid(p), pl = S.data.players[p] || {}, isMe = uid && uid === S.userId;
     let right, sub = '';
@@ -1995,7 +1883,7 @@ function viewLobby(g){
     else right = '<span class="pill gray">Not here yet</span>';
     return `<div class="row seat-row"><span class="seatno">${i + 1}</span>${av(p, 'sm')}<div class="row-main"><div class="row-title">${esc(pname(p))}</div>${sub ? `<div class="row-sub">${sub}</div>` : ''}</div>${right}</div>`;
   }).join('')}</div></div>`;
-  const pills = [`${D === 1 ? '1 deck' : '2 decks'}`, `1 → ${maxCards(n, D)} → 1 cards`, g.trump ? 'Trump rotates ' + (validOrder(g.trumpOrder) ? g.trumpOrder : DEFAULT_TRUMP).map(k => SUIT_MAP[k].s).join(' ') : 'No trump', g.reveal === 'live' ? 'Scores after every round' : 'Scores at the end'];
+  const pills = [`${D === 1 ? '1 deck' : '2 decks'}`, `1 → ${maxCards(n, D)} → 1 cards`, g.trump ? 'Trump rotates ' + (validOrder(g.trumpOrder) ? g.trumpOrder : DEFAULT_TRUMP).map(k => SUIT_MAP[k].s).join(' ') : 'No trump', tableReveal(g) === 'live' ? 'Scores after every round' : 'Scores at the end'];
   h += `<div class="summary">${pills.map(t => `<span class="pill gray">${esc(t)}</span>`).join('')}</div>`;
   let foot;
   if (me) foot = `<div class="gsum"><span>${all ? 'Everyone’s here.' : `Waiting for ${plural(n - joined, 'player')}`}</span></div>
@@ -2012,7 +1900,7 @@ function viewTable(g){
   let h = onHead(over ? 'Game Over' : `Round ${ri + 1} of ${total}`, over ? '' : onMenuBtn);
   h += `<main class="wrap game"><div class="progress" aria-hidden="true"><i style="width:${(ri / total) * 100}%"></i></div>`;
   h += `<div class="strip" id="strip" aria-label="Cards dealt per round">${Array.from({length: total}, (_, i) => `<span class="rp ${i < ri ? 'done' : i === ri ? 'cur' : ''}">${cardsFor(n, i, D)}</span>`).join('')}</div>`;
-  h += statusBanners();
+  h += statusBanners() + reconnecting();
 
   /* what's happening now */
   let title, mineTurn = false;
@@ -2087,7 +1975,7 @@ function viewTable(g){
   }
 
   /* standings */
-  if (g.reveal === 'live'){
+  if (tableReveal(g) === 'live'){
     const ranks = rankList(gameScores({playerIds: ids, rounds: d.rounds}));
     h += `<div class="sec"><div class="sec-h"><span>${d.rounds.length ? 'Standings after round ' + d.rounds.length : 'Standings'}</span>${(g.rounds || []).length ? '<button data-act="history">Round history</button>' : ''}</div><div class="list">${ranks.map(e => {
       const dl = prev ? pointsFor(prev.bids[e.pid], !!prev.made[e.pid]) : null;
@@ -2138,35 +2026,26 @@ const ONLINE_ACT = {
   onSitLink: ({id}) => {
     const pl = S.data.players[id];
     if (!S.userId || meId() || !pl || pl.claimedBy) return;
-    edit('players', id, p => { p.claimedBy = S.userId; });
-    claimSeat(id);
+    edit('players', id, p => { p.claimedBy = S.userId; }).then(ok => { if (ok) claimSeat(id); });
   },
-  onLeave: ({id}) => {
-    const g = S.data.games[ON.gid];
-    if (!g || (g.online || {}).state !== 'lobby' || seatUid(id) !== S.userId) return;
-    Store.run('seat:' + id, () => seatRef(id).delete());
-  },
+  onLeave: () => { if (tableSend({type: 'leave'})){ ON.busy = true; scheduleRender(); } },
   onStart: () => startTable(),
   onBidPick: ({v}) => { ON.bidSel = +v; renderScreen(); },
   onBid: () => { if (ON.bidSel != null) submitBid(ON.bidSel); },
   onPick: ({v}) => { if (ON.sel === v) playCard(v); else { ON.sel = v; renderScreen(); } },
   onPlay: () => { if (ON.sel) playCard(ON.sel); },
   onMenu: () => {
-    const g = S.data.games[ON.gid]; if (!g) return;
-    const lobby = (g.online || {}).state !== 'play', items = [];
-    const done = ON.ready && !lobby ? onDerive(g).rounds : [];
-    if ((g.rounds || []).length && g.reveal === 'live') items.push({label: 'Round History', fn: () => openSheet('history', {gid: g.id})});
-    if (canRunTable(g)) items.push({label: g.reveal === 'live' ? 'Hide Scores Until the End' : 'Show Scores Every Round', fn: () => {
-      Store.run('games/' + g.id, () => Store.db.doc('games/' + g.id).update({reveal: g.reveal === 'live' ? 'end' : 'live'}));
-      toast(g.reveal === 'live' ? 'Scores are hidden until the last round' : 'Scores show after every round');
+    const g = S.data.games[ON.gid]; if (!g || !ON.state) return;
+    const lobby = ON.state.status === 'lobby', items = [], reveal = tableReveal(g);
+    const done = lobby ? [] : ON.state.d.rounds;
+    if ((g.rounds || []).length && reveal === 'live') items.push({label: 'Round History', fn: () => openSheet('history', {gid: g.id})});
+    if (canRunTable(g)) items.push({label: reveal === 'live' ? 'Hide Scores Until the End' : 'Show Scores Every Round', fn: () => {
+      if (tableSend({type: 'reveal'})) toast(reveal === 'live' ? 'Scores are hidden until the last round' : 'Scores show after every round');
     }});
     items.push({label: SND.on ? 'Turn Sound Off' : 'Turn Sound On', fn: () => { SND.on = !SND.on; ls.set('jd-sound', SND.on); if (SND.on){ SND.unlock(); SND.play('land'); } toast(SND.on ? 'Sound on' : 'Sound off'); }});
     if (canRunTable(g)){
-      if (done.length) items.push({label: `End Now and Save (${plural(done.length, 'round')})`, fn: () => openActions({title: 'End the game now?', msg: `Final scores will count after ${plural(done.length, 'round')}.`, items: [{label: 'End and Save', fn: () => {
-        const sc = gameScores({playerIds: g.playerIds, rounds: done});
-        Store.run('games/' + g.id, () => Store.db.doc('games/' + g.id).update({rounds: done, scores: sc, status: 'done', endedAt: Date.now(), online: {state: 'ended'}}));
-      }}]})});
-      items.push({label: lobby ? 'Cancel Table' : 'Discard Game', danger: true, fn: () => openActions({title: lobby ? 'Cancel this table?' : 'Discard this game?', msg: 'It won’t count on any leaderboard. It stays in Recently Deleted for 30 days.', items: [{label: lobby ? 'Cancel Table' : 'Discard Game', danger: true, fn: () => { softDelete(g.id); closeLive(); }}]})});
+      if (done.length) items.push({label: `End Now and Save (${plural(done.length, 'round')})`, fn: () => openActions({title: 'End the game now?', msg: `Final scores will count after ${plural(done.length, 'round')}.`, items: [{label: 'End and Save', fn: () => tableSend({type: 'end'})}]})});
+      items.push({label: lobby ? 'Cancel Table' : 'Discard Game', danger: true, fn: () => openActions({title: lobby ? 'Cancel this table?' : 'Discard this game?', msg: 'It won’t count on any leaderboard. It stays in Recently Deleted for 30 days.', items: [{label: lobby ? 'Cancel Table' : 'Discard Game', danger: true, fn: () => tableSend({type: 'cancel'})}]})});
     }
     openActions({items});
   }
@@ -2278,9 +2157,8 @@ const SHEETS = {
       const party = S.data.parties[s.partyId] || {memberIds: []};
       const free = (party.memberIds || []).filter(id => S.data.players[id] && !s.seats.includes(id));
       const n = s.seats.length, appOk = S.mode === 'cloud' && !!S.userId;
-      /* Online tables arrive with the table server (phase 3-4); until then every game is scored with real cards. */
-      s.play = 'cards';
-      let h = `<div class="sec"><div class="sec-h">Seating order</div><div class="list">`;
+      let h = `<div class="sec"><div class="sec-h">How you’ll play</div>${seg('setPlayMode', [['cards','Real cards'],['app','In the app']], s.play)}</div>`;
+      h += `<div class="sec"><div class="sec-h">Seating order</div><div class="list">`;
       h += s.seats.length ? s.seats.map((pid, i) => `<div class="row seat-row"><span class="seatno">${i + 1}</span>${av(pid, 'sm')}<div class="row-main"><div class="row-title">${esc(pname(pid))}</div>${i === 0 ? '<div class="row-sub">Bids first in round 1</div>' : ''}</div>
           <button class="icon-btn" data-act="seatMove" data-i="${i}" data-v="-1" ${i === 0 ? 'disabled' : ''} aria-label="Move ${esc(pname(pid))} up">${I.up}</button>
           <button class="icon-btn" data-act="seatMove" data-i="${i}" data-v="1" ${i === n - 1 ? 'disabled' : ''} aria-label="Move ${esc(pname(pid))} down">${I.down}</button>
@@ -2699,6 +2577,8 @@ document.addEventListener('keydown', e => {
 
 window.KACHU = {
   start(auth){ AUTH = auth; S.userId = auth.user.uid; render(); Store.init(); },
+  /* Read-only peek used by the browser tests. */
+  debug: () => ({rounds: ON.state ? ON.state.d.rounds.length : 0, status: ON.state && ON.state.status, hand: (ON.you.hand || []).length, pid: ON.you.pid}),
 };
 document.dispatchEvent(new Event('kachu-ready'));
 })();

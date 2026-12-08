@@ -36,4 +36,5 @@ npm test
 printf 'DEV_AUTH=1\nDEAL_DELAY_MS=60\n' > .dev.vars   # local only: test sign-in (?dev=asha) and fast deals
 npx wrangler dev
 node test/live/bots.mjs 4 1      # in another terminal: one 4-player bot game
+python3 test/live/ui_game.py 4   # four browser windows play through the app (needs Playwright)
 ```
