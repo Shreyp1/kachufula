@@ -10,7 +10,7 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 | --- | --- |
 | `src/worker.js` | The Worker: API routes, serves the app |
 | `src/auth.js` | Checks Firebase sign-in tokens |
-| `migrations/` | Scorebook database tables (D1) |
+| `migrations/` | Scorebook database tables (D1), applied by `src/schema.js` |
 | `public/` | The web app (static files) |
 | `public/config.js` | Firebase web config (public settings) |
 | `client/firebase.js` | Source for the bundled sign-in library in `public/vendor/` |
@@ -19,7 +19,7 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 ## Setup
 
 1. **Cloudflare:** Workers & Pages > Create > Import a repository > pick this repo. Keep the defaults (deploy command `npx wrangler deploy`). Every push to `main` deploys.
-2. **Database:** Storage & Databases > D1 > Create, named `kachufula`. Put its id into the `d1_databases` block in `wrangler.jsonc`, and set the deploy command to `npm run db:migrate && npx wrangler deploy`.
+2. **Database:** Storage & Databases > D1 > Create, named `kachufula`, and put its id into the `d1_databases` block in `wrangler.jsonc`. The Worker creates and upgrades the tables itself on its first request (`src/schema.js`), so the deploy command stays `npx wrangler deploy`.
 3. **Sign-in:** in a Firebase project, Authentication > Sign-in method > enable Google; Settings > Authorized domains > add the app's `workers.dev` address. Put the web config in `public/config.js` and the project id in `FIREBASE_PROJECT_ID` in `wrangler.jsonc`.
 
 ## Develop

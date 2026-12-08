@@ -32,3 +32,11 @@ test('unknown API paths are 404 and everything else is the app', async () => {
   const page = await call('/party/123', { ASSETS: assets });
   assert.equal(await page.text(), '<html>app</html>');
 });
+
+test('health creates the scorebook tables when the database is bound', async () => {
+  const { fakeD1 } = await import('./fake-d1.js');
+  const { resetSchemaCheck } = await import('../src/schema.js');
+  resetSchemaCheck();
+  const res = await call('/api/health', { ASSETS: assets, FIREBASE_PROJECT_ID: 'p', DB: fakeD1() });
+  assert.deepEqual((await res.json()).database, { schema: 1 });
+});

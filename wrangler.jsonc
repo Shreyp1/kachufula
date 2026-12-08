@@ -13,7 +13,11 @@
     // Firebase project id, used only to check sign-in tokens. Filled in at setup step 4.
     "FIREBASE_PROJECT_ID": "REPLACE_ME"
   },
-  "observability": { "enabled": true }
-  // The scorebook database (D1) is added at setup step 3, once it exists:
-  // "d1_databases": [{ "binding": "DB", "database_name": "kachufula", "database_id": "<id>", "migrations_dir": "migrations" }]
+  "observability": { "enabled": true },
+  // The scorebook database. Its tables are created and upgraded by the Worker itself (src/schema.js).
+  "d1_databases": [
+    { "binding": "DB", "database_name": "kachufula", "database_id": "6a20834f-dc9f-4b67-9f03-ad537680ee15", "migrations_dir": "migrations" }
+  ],
+  // Lets the Worker import the migration files as text.
+  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }]
 }

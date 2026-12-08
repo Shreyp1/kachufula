@@ -8,7 +8,7 @@
     "deploy": "wrangler deploy",
     "build:client": "esbuild client/firebase.js --bundle --format=esm --minify --target=es2020 --outfile=public/vendor/firebase.js",
     "db:migrate": "wrangler d1 migrations apply kachufula --remote",
-    "test": "node --test test/*.test.js"
+    "test": "node --no-warnings --import ./test/sql-loader.js --test test/*.test.js"
   },
   "dependencies": {
     "jose": "^6.3.0"

@@ -1,4 +1,5 @@
 import { userFromRequest } from './auth.js';
+import { ensureSchema } from './schema.js';
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -11,6 +12,7 @@ const configured = env => !!env.FIREBASE_PROJECT_ID && env.FIREBASE_PROJECT_ID !
 /* Records (or refreshes) a signed-in user in the scorebook, once the database exists. */
 async function saveUser(env, user) {
   if (!env.DB) return false;
+  await ensureSchema(env.DB);
   const now = Date.now();
   await env.DB.prepare(
     `INSERT INTO users (id, name, email, photo, created_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
@@ -26,7 +28,12 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/health') {
-      return json({ ok: true, app: 'kachufula', signIn: configured(env), database: !!env.DB });
+      let database = false;
+      if (env.DB) {
+        try { database = { schema: await ensureSchema(env.DB) }; }
+        catch (e) { console.error('schema check failed', e); database = { error: 'unavailable' }; }
+      }
+      return json({ ok: true, app: 'kachufula', signIn: configured(env), database });
     }
 
     if (url.pathname === '/api/me') {
