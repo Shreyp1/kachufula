@@ -18,6 +18,9 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "kachufula", "database_id": "6a20834f-dc9f-4b67-9f03-ad537680ee15", "migrations_dir": "migrations" }
   ],
+  // One table server per online game.
+  "durable_objects": { "bindings": [{ "name": "TABLE", "class_name": "TableServer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TableServer"] }],
   // Lets the Worker import the migration files as text.
   "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }]
 }

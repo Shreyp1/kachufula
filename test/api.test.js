@@ -140,3 +140,11 @@ test('bad input is refused', async () => {
   await code(writeDoc(db, 'me', 'parties', 'p', { name: '' }), 'bad_body');
   await code(writeDoc(db, 'me', 'players', 'big', { name: 'x', photo: 'a'.repeat(500000) }), 'too_large');
 });
+
+test('a live online game can be created but then only its table server writes it', async () => {
+  const db = await fresh();
+  await importExport(db, 'me', sampleExport());
+  const g = { partyId: 'p1', playerIds: ['pa', 'pb'], status: 'live', kind: 'online', rounds: [], online: { state: 'lobby', host: 'me' } };
+  await writeDoc(db, 'me', 'games', 'og', g);
+  await code(writeDoc(db, 'me', 'games', 'og', { ...g, rounds: [{ cards: 1 }] }), 'table_owned');
+});

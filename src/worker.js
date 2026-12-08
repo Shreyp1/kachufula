@@ -1,6 +1,7 @@
 import { userFromRequest } from './auth.js';
 import { ensureSchema } from './schema.js';
 import { HttpError, readData, writeDoc, deleteDoc, importExport } from './api.js';
+export { TableServer } from './table-do.js';
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -83,6 +84,13 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
+    // A phone joining an online table: hand the WebSocket to that game's table server, which checks
+    // the sign-in itself (browsers can't send headers on a WebSocket, so the token comes in a message).
+    const t = url.pathname.match(/^\/api\/tables\/([A-Za-z0-9_-]{1,64})\/ws$/);
+    if (t) {
+      if (request.headers.get('upgrade') !== 'websocket') return json({ error: 'expected_websocket' }, 426);
+      return env.TABLE.get(env.TABLE.idFromName(t[1])).fetch(request);
+    }
     try {
       return await api(request, env, url);
     } catch (e) {

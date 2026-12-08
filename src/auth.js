@@ -24,18 +24,23 @@ export async function verifyFirebaseToken(token, projectId, keys = GOOGLE_KEYS) 
   };
 }
 
-/** Reads "Authorization: Bearer <token>" and verifies it; returns the user or null. */
-export async function userFromRequest(request, env) {
-  const m = (request.headers.get('authorization') || '').match(/^Bearer\s+(.+)$/i);
-  if (!m) return null;
+/** Verifies a sign-in token; returns the user or null. */
+export async function userFromToken(token, env) {
+  if (typeof token !== 'string' || !token) return null;
   // Local testing only: with DEV_AUTH=1 in .dev.vars (never deployed), "dev:<uid>:<name>" signs in.
-  if (env.DEV_AUTH === '1' && m[1].startsWith('dev:')) {
-    const [, uid, name = uid] = m[1].split(':');
+  if (env.DEV_AUTH === '1' && token.startsWith('dev:')) {
+    const [, uid, name = uid] = token.split(':');
     return uid ? { uid: 'dev-' + uid, name, email: uid + '@dev.local', photo: '' } : null;
   }
   try {
-    return await verifyFirebaseToken(m[1], env.FIREBASE_PROJECT_ID);
+    return await verifyFirebaseToken(token, env.FIREBASE_PROJECT_ID);
   } catch {
     return null;
   }
+}
+
+/** Reads "Authorization: Bearer <token>" and verifies it; returns the user or null. */
+export async function userFromRequest(request, env) {
+  const m = (request.headers.get('authorization') || '').match(/^Bearer\s+(.+)$/i);
+  return m ? userFromToken(m[1], env) : null;
 }

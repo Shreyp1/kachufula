@@ -12,12 +12,15 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 | `src/api.js` | Scorebook API: who can see and change each party, player and game; import |
 | `src/schema.js` | Creates and upgrades the database tables on first use |
 | `src/auth.js` | Checks Firebase sign-in tokens |
+| `src/rules.js` | The Judgement rules engine, shared by server and app |
+| `src/table.js` | Rules of one online table: seats, dealing, bids, plays, scoring |
+| `src/table-do.js` | The table server (one Durable Object per online game, WebSockets) |
 | `migrations/` | Scorebook database tables (D1), applied by `src/schema.js` |
 | `public/index.html` | The app: scorebook, parties, leaderboards, insights |
 | `public/boot.js` | Google sign-in, then starts the app |
 | `public/config.js` | Firebase web config (public settings) |
 | `client/firebase.js` | Source for the bundled sign-in library in `public/vendor/` |
-| `test/` | Tests (`npm test`) |
+| `test/` | Tests (`npm test`); `test/live/bots.mjs` plays bot games against `wrangler dev` |
 
 ## Setup
 
@@ -30,6 +33,7 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 ```sh
 npm install
 npm test
-echo DEV_AUTH=1 > .dev.vars   # local only: lets http://localhost:8787/?dev=asha sign in as a test user
+printf 'DEV_AUTH=1\nDEAL_DELAY_MS=60\n' > .dev.vars   # local only: test sign-in (?dev=asha) and fast deals
 npx wrangler dev
+node test/live/bots.mjs 4 1      # in another terminal: one 4-player bot game
 ```

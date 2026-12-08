@@ -169,6 +169,8 @@ export async function writeDoc(db, uid, coll, id, body) {
   const kind = ['tracked', 'manual', 'online'].includes(data.kind) ? data.kind : 'tracked';
   if (old) {
     if (old.row.party_id !== partyId) fail(400, 'bad_body', 'A game can’t move to another party.');
+    // A live online game is written only by its table server, which deals and keeps score.
+    if (old.row.kind === 'online' && old.row.status === 'live') fail(409, 'table_owned', 'This game is being played at an online table.');
     const party = (await getDoc(db, 'parties', partyId))?.data;
     if (old.row.status !== 'live' && !canManage(party, uid)) fail(403, 'leader_only', 'Only the party leader can change finished games.');
     await db.prepare('UPDATE games SET kind = ?2, status = ?3, data = ?4, started_at = ?5, ended_at = ?6, deleted_at = ?7, updated_at = ?8 WHERE id = ?1')
