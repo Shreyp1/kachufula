@@ -1,6 +1,6 @@
 import { userFromRequest } from './auth.js';
 import { ensureSchema } from './schema.js';
-import { HttpError, readData, writeDoc, deleteDoc, importExport } from './api.js';
+import { HttpError, readData, writeDoc, deleteDoc, importExport, getInvite, stopInvites, inviteInfo, joinInvite, removeMember } from './api.js';
 export { TableServer } from './table-do.js';
 
 const json = (data, status = 200) =>
@@ -69,6 +69,19 @@ async function api(request, env, url) {
   }
   if (path === '/api/import' && method === 'POST') {
     return json(await importExport(db, user.uid, await readJson(request)));
+  }
+  let r;
+  if ((r = path.match(/^\/api\/parties\/([^/]+)\/invite$/))) {
+    const pid = decodeURIComponent(r[1]);
+    if (method === 'POST') { const body = await readJson(request).catch(() => ({})); return json(await getInvite(db, user.uid, pid, !!(body && body.fresh))); }
+    if (method === 'DELETE') return json(await stopInvites(db, user.uid, pid));
+  }
+  if ((r = path.match(/^\/api\/parties\/([^/]+)\/members\/([^/]+)$/)) && method === 'DELETE') {
+    return json(await removeMember(db, user.uid, decodeURIComponent(r[1]), decodeURIComponent(r[2])));
+  }
+  if ((r = path.match(/^\/api\/invite\/([a-z0-9]{6,20})$/))) {
+    if (method === 'GET') return json(await inviteInfo(db, user.uid, r[1]));
+    if (method === 'POST') return json(await joinInvite(db, user.uid, r[1]));
   }
   const m = path.match(/^\/api\/(parties|players|games)\/([^/]+)$/);
   if (m) {

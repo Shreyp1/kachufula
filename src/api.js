@@ -65,6 +65,13 @@ export async function readData(db, uid, since = 0) {
   }
   const me = await db.prepare('SELECT name, photo FROM users WHERE id = ?1').bind(uid).first();
   if (me) out.users[uid] = { name: me.name, photo: me.photo };
+  out.partyIds = partyIds;               // so phones can drop parties they were removed from
+  out.invites = await myInvites(db, uid, partyIds);
+  if (since > 0) {                       // member lists are small: always send them whole
+    const all = await db.prepare(`SELECT m.party_id, m.user_id, m.role, u.name, u.photo FROM members m JOIN users u ON u.id = m.user_id WHERE m.party_id IN (${partyIds.length ? placeholders(partyIds.length, 1) : "''"})`).bind(...partyIds).all();
+    out.members = {};
+    for (const r of all.results) { (out.members[r.party_id] = out.members[r.party_id] || []).push({ uid: r.user_id, role: r.role }); out.users[r.user_id] = { name: r.name, photo: r.photo }; }
+  }
   return out;
 }
 
@@ -254,4 +261,93 @@ export async function importExport(db, uid, exp) {
   }
   for (let i = 0; i < stmts.length; i += 80) await db.batch(stmts.slice(i, i + 80));
   return { ok: true, parties: parties.length, players: players.length, games: games.length - skipped, skipped };
+}
+
+/* ---------- invites and members ---------- */
+const CODE_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes (0/o, 1/l/i)
+function newCode() {
+  const r = new Uint8Array(10); crypto.getRandomValues(r);
+  return Array.from(r, x => CODE_CHARS[x % CODE_CHARS.length]).join('');
+}
+async function partyFor(db, uid, partyId) {
+  if (!(await isMember(db, uid, partyId))) fail(403, 'forbidden');
+  const p = await getDoc(db, 'parties', partyId);
+  if (!p) fail(404, 'not_found');
+  return p.data;
+}
+const touchParty = (db, partyId, now) => db.prepare('UPDATE parties SET updated_at = ?2 WHERE id = ?1').bind(partyId, now);
+
+/** The party's join link, made if there isn't one yet (or replaced when `fresh`). Leader only, once there is a leader. */
+export async function getInvite(db, uid, partyId, fresh = false) {
+  const party = await partyFor(db, uid, partyId);
+  if (!canManage(party, uid)) fail(403, 'leader_only', 'Only the party leader can invite people.');
+  const now = Date.now();
+  if (!fresh) {
+    const cur = await db.prepare('SELECT code FROM invites WHERE party_id = ?1 AND active = 1 ORDER BY created_at DESC LIMIT 1').bind(partyId).first();
+    if (cur) return { code: cur.code };
+  }
+  const code = newCode();
+  await db.batch([
+    db.prepare('UPDATE invites SET active = 0 WHERE party_id = ?1').bind(partyId),
+    db.prepare('INSERT INTO invites (code, party_id, created_by, created_at, active) VALUES (?1, ?2, ?3, ?4, 1)').bind(code, partyId, uid, now),
+    touchParty(db, partyId, now),
+  ]);
+  return { code };
+}
+
+export async function stopInvites(db, uid, partyId) {
+  const party = await partyFor(db, uid, partyId);
+  if (!canManage(party, uid)) fail(403, 'leader_only', 'Only the party leader can turn off the link.');
+  const now = Date.now();
+  await db.batch([db.prepare('UPDATE invites SET active = 0 WHERE party_id = ?1').bind(partyId), touchParty(db, partyId, now)]);
+  return { ok: true };
+}
+
+/** What someone opening a join link sees before joining. */
+export async function inviteInfo(db, uid, code) {
+  const inv = await db.prepare(
+    `SELECT i.party_id, p.name, u.name AS by_name, (SELECT COUNT(*) FROM members m WHERE m.party_id = i.party_id) AS n,
+            EXISTS (SELECT 1 FROM members m WHERE m.party_id = i.party_id AND m.user_id = ?2) AS already
+     FROM invites i JOIN parties p ON p.id = i.party_id LEFT JOIN users u ON u.id = i.created_by
+     WHERE i.code = ?1 AND i.active = 1`
+  ).bind(String(code || ''), uid).first();
+  if (!inv) fail(404, 'invite_gone', 'This invite link doesn’t work any more. Ask for a new one.');
+  return { partyId: inv.party_id, name: inv.name, invitedBy: inv.by_name || '', members: inv.n, already: !!inv.already };
+}
+
+export async function joinInvite(db, uid, code) {
+  const info = await inviteInfo(db, uid, code);
+  if (!info.already) {
+    const now = Date.now();
+    await db.batch([
+      db.prepare("INSERT OR IGNORE INTO members (party_id, user_id, role, joined_at) VALUES (?1, ?2, 'member', ?3)").bind(info.partyId, uid, now),
+      touchParty(db, info.partyId, now),
+    ]);
+  }
+  return { ok: true, partyId: info.partyId };
+}
+
+/** Removes a member: yourself (leaving) or, for the leader, anyone else. */
+export async function removeMember(db, uid, partyId, who) {
+  const party = await partyFor(db, uid, partyId);
+  if (who !== uid && !canManage(party, uid)) fail(403, 'leader_only', 'Only the party leader can remove people.');
+  if (party.leaderUser && party.leaderUser === who) fail(409, 'leader_leaving', 'Hand leadership to someone else first.');
+  const now = Date.now();
+  const stmts = [db.prepare('DELETE FROM members WHERE party_id = ?1 AND user_id = ?2').bind(partyId, who), touchParty(db, partyId, now)];
+  // Someone who is removed is no longer "This is me" on the party's players they had linked? They keep
+  // their player link: it is theirs across parties, and their past scores stay with the player.
+  await db.batch(stmts);
+  return { ok: true };
+}
+
+/** Invite codes for the parties this user manages, shown on the party page. */
+export async function myInvites(db, uid, partyIds) {
+  if (!partyIds.length) return {};
+  const { results } = await db.prepare(
+    `SELECT i.party_id, i.code, p.data FROM invites i JOIN parties p ON p.id = i.party_id
+     WHERE i.active = 1 AND i.party_id IN (${placeholders(partyIds.length, 1)}) ORDER BY i.created_at`
+  ).bind(...partyIds).all();
+  const out = {};
+  for (const r of results) if (canManage(parse(r.data), uid)) out[r.party_id] = r.code;
+  return out;
 }

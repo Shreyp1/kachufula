@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeD1 } from './fake-d1.js';
 import { migrate } from '../src/schema.js';
-import { readData, writeDoc, deleteDoc, importExport, HttpError } from '../src/api.js';
+import { readData, writeDoc, deleteDoc, importExport, HttpError, getInvite, stopInvites, inviteInfo, joinInvite, removeMember } from '../src/api.js';
 
 const T = 1794000000000;
 export function sampleExport() {
@@ -147,4 +147,51 @@ test('a live online game can be created but then only its table server writes it
   const g = { partyId: 'p1', playerIds: ['pa', 'pb'], status: 'live', kind: 'online', rounds: [], online: { state: 'lobby', host: 'me' } };
   await writeDoc(db, 'me', 'games', 'og', g);
   await code(writeDoc(db, 'me', 'games', 'og', { ...g, rounds: [{ cards: 1 }] }), 'table_owned');
+});
+
+test('a join link lets a friend in, and only then do they see the party', async () => {
+  const db = await fresh();
+  await importExport(db, 'me', sampleExport());
+  await code(inviteInfo(db, 'friend', 'nope123456'), 'invite_gone');
+  const { code: c } = await getInvite(db, 'me', 'p1');
+  assert.match(c, /^[a-z0-9]{10}$/);
+  assert.equal((await getInvite(db, 'me', 'p1')).code, c, 'same link until a fresh one is asked for');
+  assert.deepEqual(Object.keys((await readData(db, 'friend')).parties), []);
+  const info = await inviteInfo(db, 'friend', c);
+  assert.deepEqual([info.name, info.members, info.already], ['Codenames', 1, false]);
+  assert.equal((await joinInvite(db, 'friend', c)).partyId, 'p1');
+  const d = await readData(db, 'friend');
+  assert.deepEqual(Object.keys(d.parties), ['p1']);
+  assert.ok(d.players.pa && d.games.g1);
+  assert.deepEqual(d.partyIds, ['p1']);
+  assert.ok(!('p2' in d.parties), 'other parties stay private');
+  assert.deepEqual(d.invites, { p1: c }, 'with no leader account yet, every member may share the link');
+});
+
+test('a fresh link replaces the old one; turning links off stops joining', async () => {
+  const db = await fresh();
+  await importExport(db, 'me', sampleExport());
+  const a = (await getInvite(db, 'me', 'p1')).code, b = (await getInvite(db, 'me', 'p1', true)).code;
+  assert.notEqual(a, b);
+  await code(joinInvite(db, 'friend', a), 'invite_gone');
+  await stopInvites(db, 'me', 'p1');
+  await code(joinInvite(db, 'friend', b), 'invite_gone');
+});
+
+test('with a leader, only the leader invites and removes; anyone can leave; the leader must hand over first', async () => {
+  const db = await fresh();
+  await importExport(db, 'me', sampleExport());
+  const pa = (await readData(db, 'me')).players.pa;
+  await writeDoc(db, 'me', 'players', 'pa', { ...pa, claimedBy: 'me' }); // me becomes leader of p1
+  await joinInvite(db, 'friend', (await getInvite(db, 'me', 'p1')).code);
+  await joinInvite(db, 'stranger', (await getInvite(db, 'me', 'p1')).code);
+  await code(getInvite(db, 'friend', 'p1'), 'leader_only');
+  await code(removeMember(db, 'friend', 'p1', 'stranger'), 'leader_only');
+  assert.ok('p1' in (await readData(db, 'me')).invites);
+  assert.deepEqual((await readData(db, 'friend')).invites, {});
+  await removeMember(db, 'me', 'p1', 'stranger');
+  assert.deepEqual(Object.keys((await readData(db, 'stranger')).parties), []);
+  await removeMember(db, 'friend', 'p1', 'friend');
+  assert.deepEqual((await readData(db, 'friend')).partyIds, []);
+  await code(removeMember(db, 'me', 'p1', 'me'), 'leader_leaving');
 });

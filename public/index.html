@@ -609,7 +609,19 @@ const Store = {
       for (const c of ['players', 'parties', 'games']) if (d[c] && Object.keys(d[c]).length) S.data[c] = Object.assign({}, S.data[c], d[c]);
       for (const x of d.deleted || []){ if (S.data[x.coll]){ const m = Object.assign({}, S.data[x.coll]); delete m[x.id]; S.data[x.coll] = m; } }
       S.profiles = Object.assign({}, S.profiles, d.users || {});
-      if (d.members) S.members = Object.assign({}, S.members || {}, d.members);
+      if (d.members) S.members = Object.assign({}, full ? {} : S.members || {}, d.members);
+      if (d.invites) S.invites = d.invites;
+      if (Array.isArray(d.partyIds)){
+        // Drop parties this person has left or been removed from, with their games.
+        const keep = new Set(d.partyIds);
+        const gone = Object.keys(S.data.parties).filter(id => !keep.has(id));
+        if (gone.length){
+          const parties = Object.assign({}, S.data.parties), games = Object.assign({}, S.data.games);
+          gone.forEach(id => delete parties[id]);
+          Object.values(games).forEach(g => { if (!keep.has(g.partyId)) delete games[g.id]; });
+          S.data.parties = parties; S.data.games = games;
+        }
+      }
       this.since = Math.max(0, (d.now || Date.now()) - 3000);
       S.loaded = true; S.dbError = null; S.dbOk = true;
       scheduleRender();
@@ -862,7 +874,7 @@ function viewParties(){
     h += `<div class="empty"><div class="fan">${card('', SUITS[0])}${card('', SUITS[3])}${card('', SUITS[2])}</div><p>Opening the scorebook…</p></div>`;
   } else if (!parties.length){
     h += `<div class="empty"><div class="fan">${card('A', SUITS[0])}${card('K', SUITS[3])}${card('Q', SUITS[1])}</div>
-      <h2>Start your first party</h2><p>A party is the group you play with. Each one keeps its own all-time leaderboard.</p>
+      <h2>Start your first party</h2><p>A party is the group you play with. Each one keeps its own all-time leaderboard. Got an invite link? Open it to join your friends.</p>
       ${S.readOnly ? '' : '<button class="btn fill" data-act="newParty">New Party</button>'}</div>`;
   } else {
     h += `<div class="sec"><div class="list">${parties.map(p => {
@@ -981,8 +993,31 @@ function membersList(p){
       <div class="row-sub">${stats[id] ? plural(stats[id].games, 'game') + ' here · ' + plural(stats[id].wins, 'win') : 'No games here yet'}</div></div>${I.chev}</button>`).join('');
   if (!S.readOnly) h += `<button class="row av-row" data-act="addMembers" data-id="${p.id}"><span class="av" style="--c:var(--tint-soft);color:var(--tint)">${I.plus}</span><div class="row-main"><div class="row-title tint">Add Players</div></div></button>`;
   h += `</div><p class="sec-f">Seating order is set when you start each game.</p></div>`;
+  return h + peopleSection(p);
+}
+
+/* People = the signed-in accounts that can see this party. Players are names at the table. */
+function peopleSection(p){
+  const list = ((S.members || {})[p.id] || []).slice().sort((a, b) => (a.uid === S.userId ? -1 : b.uid === S.userId ? 1 : 0) || String(prof(a.uid).name).localeCompare(prof(b.uid).name));
+  const manage = canManage(p), lead = p.leaderUser;
+  let h = `<div class="sec"><div class="sec-h"><span>People</span><span>${list.length}</span></div><div class="list">`;
+  h += list.map(m => {
+    const u = prof(m.uid), me = m.uid === S.userId, linked = Object.values(S.data.players).find(x => x.claimedBy === m.uid);
+    const tappable = !S.readOnly && (me ? lead !== m.uid : manage && lead !== m.uid);
+    return `<button class="row av-row" ${tappable ? `data-act="personMenu" data-id="${esc(m.uid)}" data-party="${p.id}"` : 'disabled style="opacity:1"'}>${personAv(m.uid)}
+      <div class="row-main"><div class="row-title">${esc(u.name || 'Someone')}${me ? ' <span class="pill">You</span>' : ''}${lead === m.uid ? ' <span class="pill gold">Leader</span>' : ''}</div>
+      <div class="row-sub">${linked ? 'Plays as ' + esc(linked.name) : 'Not linked to a player yet'}</div></div></button>`;
+  }).join('');
+  if (manage && !S.readOnly) h += `<button class="row av-row" data-act="inviteOpen" data-id="${p.id}"><span class="av" style="--c:var(--tint-soft);color:var(--tint)">${I.plus}</span><div class="row-main"><div class="row-title tint">Invite Friends</div><div class="row-sub">Share a link that lets people join this party</div></div></button>`;
+  h += `</div>${manage ? '' : '<p class="sec-f">Ask the party leader for an invite link to bring someone in.</p>'}</div>`;
   return h;
 }
+const prof = uid => (S.profiles && S.profiles[uid]) || {};
+function personAv(uid){
+  const u = prof(uid), photo = typeof u.photo === 'string' && /^https:\/\//.test(u.photo) ? u.photo : '';
+  return `<span class="av" style="--c:var(--c${hash(uid) % 10})" aria-hidden="true">${photo ? `<img src="${esc(photo)}" alt="" referrerpolicy="no-referrer">` : esc(initials(u.name || '?'))}</span>`;
+}
+const inviteUrl = code => `${location.origin}/join/${code}`;
 
 /* ---------- party insights ---------- */
 /* Everything here is worked out from one party's finished games, so a player's
@@ -1256,6 +1291,19 @@ function viewPlayer(pid, asMe){
   return h + (asMe ? accountSection() : '') + '</main>';
 }
 
+/* Opening https://…/join/<code> shows who invited you and lets you join. */
+async function openJoinLink(){
+  const m = location.pathname.match(/^\/join\/([a-z0-9]{6,20})$/);
+  if (!m) return;
+  history.replaceState(null, '', '/' + location.search);
+  const code = m[1];
+  openSheet('joinParty', {code, info: null});
+  try {
+    const info = await apiFetch('/api/invite/' + code);
+    if (info.already){ closeSheet(); push({name: 'party', id: info.partyId}); toast(`You’re already in ${info.name}`); return; }
+    if (S.sheet && S.sheet.type === 'joinParty'){ S.sheet.info = info; renderSheet(); }
+  } catch(e){ if (S.sheet && S.sheet.type === 'joinParty'){ S.sheet.error = e.message; renderSheet(); } }
+}
 function accountSection(){
   const u = AUTH && AUTH.user;
   if (!u) return '';
@@ -2286,6 +2334,39 @@ const SHEETS = {
       closeSheet(); toast('Points updated');
     }
   },
+  invite: {
+    title: 'Invite Friends', primary: 'Done', short: true, live: true,
+    valid: () => true,
+    body: s => {
+      const code = (S.invites || {})[s.partyId], party = S.data.parties[s.partyId] || {};
+      if (s.loading && !code) return `<div class="sec"><p class="sec-f">Making a link…</p></div>`;
+      if (!code) return `<div class="sec"><div class="list"><button class="row" data-act="inviteMake"><div class="row-main"><div class="row-title tint">Create an Invite Link</div><div class="row-sub">Anyone with it can join ${esc(party.name || 'this party')}</div></div></button></div></div>`;
+      return `<div class="sec"><div class="list"><div class="row"><div class="row-main"><div class="row-sub">Join link for ${esc(party.name || 'this party')}</div><div class="row-title" style="white-space:normal;overflow-wrap:anywhere;font-size:15px">${esc(inviteUrl(code))}</div></div></div></div>
+        ${navigator.share ? `<div class="btn-row"><button class="btn fill" data-act="inviteShare">Share</button><button class="btn tinted" data-act="inviteCopy">Copy Link</button></div>` : `<div style="margin-top:14px"><button class="btn fill" data-act="inviteCopy">Copy Link</button></div>`}</div>
+        <div class="sec"><div class="list"><button class="row" data-act="inviteNew"><div class="row-main"><div class="row-title tint">Make a New Link</div><div class="row-sub">The old one stops working</div></div></button>
+        <button class="row" data-act="inviteStop"><div class="row-main"><div class="row-title danger">Turn Off the Link</div></div></button></div>
+        <p class="sec-f">Anyone who opens the link and signs in with Google joins the party and sees its games and leaderboards.</p></div>`;
+    },
+    submit: () => closeSheet()
+  },
+  joinParty: {
+    title: 'Join Party', primary: s => s.busy ? 'Joining…' : 'Join', short: true,
+    valid: s => !s.busy && !!s.info,
+    body: s => s.error ? `<div class="empty"><h2>Link not working</h2><p>${esc(s.error)}</p></div>`
+      : !s.info ? `<div class="sec"><p class="sec-f">Opening the invite…</p></div>`
+      : `<div class="profile-head"><span class="tile" style="width:64px;height:64px;font-size:34px;border-radius:16px;--c:var(--c${(hash(s.info.partyId) + 3) % 10})" aria-hidden="true">${partySuit(s.info.partyId)}</span><h1>${esc(s.info.name)}</h1>
+        <div class="row-sub">${s.info.invitedBy ? 'Invited by ' + esc(s.info.invitedBy) + ' · ' : ''}${plural(s.info.members, 'person', 'people')}</div></div>
+        <p class="sec-f" style="text-align:center">You’ll see this party’s games and leaderboards, and can play at its tables.</p>`,
+    submit: async s => {
+      s.busy = true; renderSheet();
+      try {
+        const r = await apiFetch('/api/invite/' + s.code, {method: 'POST', body: '{}'});
+        await Store.load(true); closeSheet();
+        S.tab = 'parties'; S.stacks.parties = [{name: 'parties'}]; push({name: 'party', id: r.partyId});
+        toast(`You joined ${s.info.name}`);
+      } catch(e){ s.busy = false; s.error = e.message; renderSheet(); }
+    }
+  },
   importData: {
     title: 'Import', primary: s => s.busy ? 'Importing…' : 'Import',
     valid: s => !s.busy && !!(s.text || '').trim(),
@@ -2316,7 +2397,7 @@ const SHEETS = {
 const dayStr = ts => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 
-function openSheet(type, data){ S.sheet = Object.assign({type, name:'', newName:'', sel:[], _new:true, live: !!SHEETS[type].live}, data); renderSheet(); }
+function openSheet(type, data){ S.sheet = Object.assign({type, name:'', newName:'', sel:[], _new:true, live: !!SHEETS[type].live}, data); if (type === 'invite') S._lastInvite = data.partyId; renderSheet(); }
 function openActions(cfg){ S.sheet = Object.assign({type:'actions', _new:true}, cfg); renderSheet(); }
 function closeSheet(){ S.sheet = null; renderSheet(); }
 function renderSheet(){
@@ -2377,6 +2458,47 @@ const ACT = {
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
   },
   importOpen: () => openSheet('importData', {text: '', fileName: '', busy: false}),
+  inviteOpen: ({id}) => {
+    openSheet('invite', {partyId: id, loading: !(S.invites || {})[id]});
+    if (!(S.invites || {})[id]) ACT.inviteMake();
+  },
+  inviteMake: async (fresh) => {
+    const s = S.sheet; if (!s || s.type !== 'invite') return;
+    s.loading = true; renderSheet();
+    try { const r = await apiFetch(`/api/parties/${encodeURIComponent(s.partyId)}/invite`, {method: 'POST', body: JSON.stringify({fresh: fresh === true})}); S.invites = Object.assign({}, S.invites, {[s.partyId]: r.code}); }
+    catch(e){ toast(e.message || 'Couldn’t make a link.'); }
+    s.loading = false; renderSheet();
+  },
+  inviteNew: () => openActions({title: 'Make a new link?', msg: 'The current link stops working. People already in the party stay.', items: [{label: 'Make New Link', fn: () => { const id = S._lastInvite; openSheet('invite', {partyId: id}); ACT.inviteMake(true); }}]}),
+  inviteStop: () => openActions({title: 'Turn off the link?', msg: 'Nobody new can join until you make a new one.', items: [{label: 'Turn Off', danger: true, fn: async () => {
+    const id = S._lastInvite;
+    try { await apiFetch(`/api/parties/${encodeURIComponent(id)}/invite`, {method: 'DELETE'}); const m = Object.assign({}, S.invites); delete m[id]; S.invites = m; toast('Link turned off'); }
+    catch(e){ toast(e.message || 'Couldn’t turn it off.'); }
+    openSheet('invite', {partyId: id});
+  }}]}),
+  inviteCopy: async () => {
+    const code = (S.invites || {})[S.sheet.partyId]; if (!code) return;
+    try { await navigator.clipboard.writeText(inviteUrl(code)); toast('Link copied'); } catch(e){ toast('Couldn’t copy. Press and hold the link to copy it.'); }
+  },
+  inviteShare: async () => {
+    const code = (S.invites || {})[S.sheet.partyId], party = S.data.parties[S.sheet.partyId] || {}; if (!code) return;
+    if (navigator.share){ try { await navigator.share({title: 'Kachufula', text: `Join ${party.name || 'our party'} on Kachufula`, url: inviteUrl(code)}); } catch(e){} }
+    else ACT.inviteCopy();
+  },
+  personMenu: ({id, party}) => {
+    const p = S.data.parties[party]; if (!p) return;
+    const me = id === S.userId, name = prof(id).name || 'this person';
+    const go = async () => {
+      try {
+        await apiFetch(`/api/parties/${encodeURIComponent(party)}/members/${encodeURIComponent(id)}`, {method: 'DELETE'});
+        if (me){ await Store.load(true); S.stacks[S.tab] = [S.stacks[S.tab][0]]; render(); toast(`You left ${p.name}`); }
+        else { await Store.load(false); toast(`${name} was removed`); }
+      } catch(e){ toast(e.message || 'That didn’t work. Try again.'); }
+    };
+    openActions(me
+      ? {title: `Leave ${p.name}?`, msg: 'You won’t see its games or leaderboards until someone invites you again. Your scores stay.', items: [{label: 'Leave Party', danger: true, fn: go}]}
+      : {title: `Remove ${name}?`, msg: 'They won’t see this party any more. Their player and scores stay.', items: [{label: 'Remove', danger: true, fn: go}]});
+  },
   signOut: () => openActions({title: 'Sign out?', items: [{label: 'Sign Out', danger: true, fn: () => AUTH && AUTH.signOut()}]}),
   openParty: ({id}) => { closeSheet(); if (S.game) S.game = null; push({name:'party', id}); },
   openPlayer: ({id}) => { if (S.game){ S.game = null; } push({name:'player', id}); },
@@ -2576,7 +2698,7 @@ document.addEventListener('keydown', e => {
 });
 
 window.KACHU = {
-  start(auth){ AUTH = auth; S.userId = auth.user.uid; render(); Store.init(); },
+  start(auth){ AUTH = auth; S.userId = auth.user.uid; render(); Store.init().then(openJoinLink); },
   /* Read-only peek used by the browser tests. */
   debug: () => ({rounds: ON.state ? ON.state.d.rounds.length : 0, status: ON.state && ON.state.status, hand: (ON.you.hand || []).length, pid: ON.you.pid}),
 };
