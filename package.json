@@ -1,0 +1,21 @@
+{
+  "name": "kachufula",
+  "private": true,
+  "type": "module",
+  "description": "Kachufula: play and score the card game Judgement (Kachuful) with friends.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "build:client": "esbuild client/firebase.js --bundle --format=esm --minify --target=es2020 --outfile=public/vendor/firebase.js",
+    "db:migrate": "wrangler d1 migrations apply kachufula --remote",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "jose": "^6.3.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "firebase": "^13.4.0",
+    "wrangler": "^4.171.1"
+  }
+}
