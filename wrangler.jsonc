@@ -10,8 +10,8 @@
     "run_worker_first": ["/api/*"]
   },
   "vars": {
-    // Firebase project id, used only to check sign-in tokens. Filled in at setup step 4.
-    "FIREBASE_PROJECT_ID": "REPLACE_ME"
+    // Firebase project id, used only to check sign-in tokens.
+    "FIREBASE_PROJECT_ID": "kachufula-dedae"
   },
   "observability": { "enabled": true },
   // The scorebook database. Its tables are created and upgraded by the Worker itself (src/schema.js).
