@@ -9,9 +9,12 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 | Path | What it is |
 | --- | --- |
 | `src/worker.js` | The Worker: API routes, serves the app |
+| `src/api.js` | Scorebook API: who can see and change each party, player and game; import |
+| `src/schema.js` | Creates and upgrades the database tables on first use |
 | `src/auth.js` | Checks Firebase sign-in tokens |
 | `migrations/` | Scorebook database tables (D1), applied by `src/schema.js` |
-| `public/` | The web app (static files) |
+| `public/index.html` | The app: scorebook, parties, leaderboards, insights |
+| `public/boot.js` | Google sign-in, then starts the app |
 | `public/config.js` | Firebase web config (public settings) |
 | `client/firebase.js` | Source for the bundled sign-in library in `public/vendor/` |
 | `test/` | Tests (`npm test`) |
@@ -27,5 +30,6 @@ Runs free on Cloudflare: a Worker serves the app and its API, each live game run
 ```sh
 npm install
 npm test
+echo DEV_AUTH=1 > .dev.vars   # local only: lets http://localhost:8787/?dev=asha sign in as a test user
 npx wrangler dev
 ```

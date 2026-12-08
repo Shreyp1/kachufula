@@ -2,6 +2,7 @@
 import { DatabaseSync } from 'node:sqlite';
 export function fakeD1() {
   const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = ON');
   const stmt = (sql, args = []) => ({
     sql, args,
     bind: (...a) => stmt(sql, a),

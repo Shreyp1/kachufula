@@ -28,6 +28,11 @@ export async function verifyFirebaseToken(token, projectId, keys = GOOGLE_KEYS) 
 export async function userFromRequest(request, env) {
   const m = (request.headers.get('authorization') || '').match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
+  // Local testing only: with DEV_AUTH=1 in .dev.vars (never deployed), "dev:<uid>:<name>" signs in.
+  if (env.DEV_AUTH === '1' && m[1].startsWith('dev:')) {
+    const [, uid, name = uid] = m[1].split(':');
+    return uid ? { uid: 'dev-' + uid, name, email: uid + '@dev.local', photo: '' } : null;
+  }
   try {
     return await verifyFirebaseToken(m[1], env.FIREBASE_PROJECT_ID);
   } catch {

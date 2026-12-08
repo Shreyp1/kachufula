@@ -1,8 +1,10 @@
 import m0001 from '../migrations/0001_init.sql';
+import m0002 from '../migrations/0002_documents.sql';
 
-/* Migrations in order. Each one's statements are written so they are safe to run twice
-   (IF NOT EXISTS), because two servers may start at the same moment. */
-export const MIGRATIONS = [{ version: 1, sql: m0001 }];
+/* Migrations in order. Each runs as one batch together with its version row, so it applies
+   whole or not at all. If two servers race, the loser's batch fails and its next request
+   simply finds the migration already applied. */
+export const MIGRATIONS = [{ version: 1, sql: m0001 }, { version: 2, sql: m0002 }];
 
 /** Splits a migration file into single statements, dropping -- comments. */
 export function statements(sql) {

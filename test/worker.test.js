@@ -27,8 +27,9 @@ test('/api/me with a bad token is refused', async () => {
   assert.equal(res.status, 401);
 });
 
-test('unknown API paths are 404 and everything else is the app', async () => {
-  assert.equal((await call('/api/nope', { ASSETS: assets })).status, 404);
+test('unknown API paths need sign-in, then are 404; everything else is the app', async () => {
+  assert.equal((await call('/api/nope', { ASSETS: assets, FIREBASE_PROJECT_ID: 'p' })).status, 401);
+  assert.equal((await call('/api/nope', { ASSETS: assets, DEV_AUTH: '1', DB: (await import('./fake-d1.js')).fakeD1() }, { headers: { authorization: 'Bearer dev:u1' } })).status, 404);
   const page = await call('/party/123', { ASSETS: assets });
   assert.equal(await page.text(), '<html>app</html>');
 });
@@ -38,5 +39,5 @@ test('health creates the scorebook tables when the database is bound', async () 
   const { resetSchemaCheck } = await import('../src/schema.js');
   resetSchemaCheck();
   const res = await call('/api/health', { ASSETS: assets, FIREBASE_PROJECT_ID: 'p', DB: fakeD1() });
-  assert.deepEqual((await res.json()).database, { schema: 1 });
+  assert.deepEqual((await res.json()).database, { schema: 2 });
 });
